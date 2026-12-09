@@ -5,7 +5,7 @@ import { childParam, forEachChild, mergeById } from './children.js';
 
 export function registerCalendarTools(
   server: McpServer,
-  getClient: () => AulaAPIClient | null
+  getClient: () => Promise<AulaAPIClient | null>
 ) {
   server.registerTool(
     'aula_get_calendar',
@@ -22,7 +22,7 @@ export function registerCalendarTools(
       },
     },
     async ({ days_back, days_forward, filter, child }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],

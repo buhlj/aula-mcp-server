@@ -3,6 +3,8 @@ import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { SessionManager } from '../session/sessionManager.js';
 import type { QRCaptureSession } from '../browser/qrCapture.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
+import type { ConnectionManager } from '../lib/connection.js';
+import { isSessionInvalidError, errorMessage } from '../lib/errors.js';
 
 /**
  * Register authentication tools on the MCP server.
@@ -18,8 +20,9 @@ export function registerAuthTools(
     sessionManager: SessionManager;
     getQRSession: () => QRCaptureSession;
     setQRSession: (session: QRCaptureSession) => void;
-    getAulaClient: () => AulaAPIClient | null;
+    getAulaClient: () => Promise<AulaAPIClient | null>;
     initAulaClient: () => Promise<AulaAPIClient>;
+    connection: ConnectionManager<AulaAPIClient>;
   }
 ) {
   // ── aula_login ──────────────────────────────────────────────────────
@@ -30,12 +33,10 @@ export function registerAuthTools(
       inputSchema: {},
     },
     async () => {
-      // First, try the existing session
+      // First, try the existing session (reconnects automatically if needed)
       if (deps.sessionManager.isSessionAvailable()) {
-        try {
-          const client = await deps.initAulaClient();
-          await client.PingAula();
-          deps.sessionManager.updateLastPinged();
+        const client = await deps.getAulaClient();
+        if (client) {
           return {
             content: [
               {
@@ -44,10 +45,21 @@ export function registerAuthTools(
               },
             ],
           };
-        } catch {
-          deps.sessionManager.markExpired();
-          // Fall through to QR flow
         }
+        if (deps.connection.state !== 'expired') {
+          // Aula could not be reached, but the session was not rejected.
+          // Don't throw away a possibly valid session for a network problem.
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: `Aula could not be reached right now (${deps.connection.lastError || 'no answer'}). The stored session is kept and the server keeps reconnecting automatically. Try again in a minute.`,
+              },
+            ],
+            isError: true,
+          };
+        }
+        // Session was rejected by Aula — fall through to QR flow
       }
 
       // Need fresh authentication — launch browser and capture QR
@@ -198,16 +210,20 @@ export function registerAuthTools(
         };
       }
 
-      // Try a live ping
-      const client = deps.getAulaClient();
+      // Try a live ping (reconnects automatically if the client was lost)
+      const client = await deps.getAulaClient();
       if (!client) {
+        const expired = deps.connection.state === 'expired';
         return {
           content: [
             {
               type: 'text' as const,
               text: JSON.stringify({
                 authenticated: false,
-                reason: 'Session file exists but Aula client not initialized. Call aula_login.',
+                connection: deps.connection.state,
+                reason: expired
+                  ? 'Session was rejected by Aula. Call aula_login.'
+                  : `Aula not reachable right now; reconnecting automatically. Last error: ${deps.connection.lastError || 'none'}`,
                 sessionAge: deps.sessionManager.getSessionAge(),
               }),
             },
@@ -224,21 +240,25 @@ export function registerAuthTools(
               type: 'text' as const,
               text: JSON.stringify({
                 authenticated: true,
+                connection: deps.connection.state,
                 sessionAge: deps.sessionManager.getSessionAge(),
-                lastPinged: new Date(session.lastPinged).toISOString(),
+                lastPinged: new Date(Date.now()).toISOString(),
               }),
             },
           ],
         };
-      } catch {
-        deps.sessionManager.markExpired();
+      } catch (err) {
+        const invalid = isSessionInvalidError(err);
+        if (invalid) deps.sessionManager.markExpired();
         return {
           content: [
             {
               type: 'text' as const,
               text: JSON.stringify({
                 authenticated: false,
-                reason: 'Session expired (ping failed)',
+                reason: invalid
+                  ? 'Session expired. Call aula_login.'
+                  : `Ping failed (${errorMessage(err)}); session kept, will retry automatically.`,
                 sessionAge: deps.sessionManager.getSessionAge(),
               }),
             },

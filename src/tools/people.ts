@@ -4,7 +4,7 @@ import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
 
 export function registerPeopleTools(
   server: McpServer,
-  getClient: () => AulaAPIClient | null
+  getClient: () => Promise<AulaAPIClient | null>
 ) {
   server.registerTool(
     'aula_find_people',
@@ -19,7 +19,7 @@ export function registerPeopleTools(
       },
     },
     async ({ name, role }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],

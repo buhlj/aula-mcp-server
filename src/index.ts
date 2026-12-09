@@ -29,17 +29,19 @@ import { registerPeopleTools } from './tools/people.js';
 import { registerMeebookTools } from './tools/meebook.js';
 import { registerAttachmentTools } from './tools/attachments.js';
 import { registerChildrenTools } from './tools/children.js';
+import { registerGroupTools } from './tools/groups.js';
+import { ConnectionManager } from './lib/connection.js';
+import { isSessionInvalidError } from './lib/errors.js';
 
 // ── Shared State ──────────────────────────────────────────────────────
 
 const sessionManager = new SessionManager();
-let aulaClient: AulaAPIClient | null = null;
 let qrSession: QRCaptureSession | null = null;
-let keepaliveInterval: ReturnType<typeof setInterval> | null = null;
 
 // ── Aula Client Initialization ────────────────────────────────────────
 
-async function initAulaClient(): Promise<AulaAPIClient> {
+/** Create a logged-in Aula client from the stored session (does not store it). */
+async function createAulaClient(): Promise<AulaAPIClient> {
   const aulaConfig = new AulaClientConfig();
   aulaConfig.sessionIdProvider = sessionManager;
 
@@ -65,44 +67,32 @@ async function initAulaClient(): Promise<AulaAPIClient> {
     }
   }
 
-  aulaClient = client;
-  startKeepalive();
   return client;
 }
 
-// ── Session Keepalive ─────────────────────────────────────────────────
+// ── Connection (auto-reconnect + keepalive) ───────────────────────────
 
-function startKeepalive() {
-  if (keepaliveInterval) return; // Already running
+const connection = new ConnectionManager<AulaAPIClient>(
+  {
+    init: createAulaClient,
+    ping: (client) => client.PingAula(),
+    hasStoredSession: () => sessionManager.isSessionAvailable(),
+    markExpired: () => sessionManager.markExpired(),
+    isSessionInvalid: isSessionInvalidError,
+    onPinged: () => sessionManager.updateLastPinged(),
+    log: (msg) => console.error(msg),
+  },
+  { keepaliveMs: config.pingIntervalMinutes * 60 * 1000 }
+);
 
-  const intervalMs = config.pingIntervalMinutes * 60 * 1000;
-  let consecutiveFailures = 0;
-
-  keepaliveInterval = setInterval(async () => {
-    if (!aulaClient) return;
-
-    try {
-      await aulaClient.PingAula();
-      sessionManager.updateLastPinged();
-      consecutiveFailures = 0;
-    } catch {
-      consecutiveFailures++;
-      if (consecutiveFailures >= 3) {
-        sessionManager.markExpired();
-        aulaClient = null;
-        stopKeepalive();
-        // Session will be re-established next time user calls aula_login
-      }
-    }
-  }, intervalMs);
+/** Used after a fresh MitID login: build the client and hand it to the connection. */
+async function initAulaClient(): Promise<AulaAPIClient> {
+  const client = await createAulaClient();
+  connection.setClient(client);
+  return client;
 }
 
-function stopKeepalive() {
-  if (keepaliveInterval) {
-    clearInterval(keepaliveInterval);
-    keepaliveInterval = null;
-  }
-}
+const getClient = () => connection.getClient();
 
 // ── MCP Server Setup ──────────────────────────────────────────────────
 
@@ -118,19 +108,21 @@ function createMcpServer(): McpServer {
     sessionManager,
     getQRSession: () => qrSession!,
     setQRSession: (session) => { qrSession = session; },
-    getAulaClient: () => aulaClient,
+    getAulaClient: getClient,
     initAulaClient,
+    connection,
   });
 
-  registerPostsTools(server, () => aulaClient);
-  registerMessagesTools(server, () => aulaClient);
-  registerCalendarTools(server, () => aulaClient);
-  registerDailyTools(server, () => aulaClient);
-  registerGalleryTools(server, () => aulaClient);
-  registerPeopleTools(server, () => aulaClient);
-  registerMeebookTools(server, () => aulaClient);
+  registerPostsTools(server, getClient);
+  registerMessagesTools(server, getClient);
+  registerCalendarTools(server, getClient);
+  registerDailyTools(server, getClient);
+  registerGalleryTools(server, getClient);
+  registerPeopleTools(server, getClient);
+  registerMeebookTools(server, getClient);
   registerAttachmentTools(server);
-  registerChildrenTools(server, () => aulaClient);
+  registerChildrenTools(server, getClient);
+  registerGroupTools(server, getClient);
 
   return server;
 }
@@ -138,16 +130,10 @@ function createMcpServer(): McpServer {
 // ── Startup ───────────────────────────────────────────────────────────
 
 async function main() {
-  // Try to restore an existing session on startup
-  if (sessionManager.isSessionAvailable()) {
-    try {
-      await initAulaClient();
-      // Session restored successfully — keepalive started
-    } catch {
-      // Stored session is stale — that's fine, user will call aula_login
-      sessionManager.markExpired();
-    }
-  }
+  // Restore the stored session in the background. Network errors (e.g. right
+  // after boot) are retried with backoff; only an explicit "session invalid"
+  // answer from Aula marks it expired.
+  void connection.start();
 
   const useHttp = process.argv.includes('--http') || process.env.MCP_TRANSPORT === 'http';
   if (useHttp) {
@@ -163,13 +149,13 @@ async function main() {
 
 // Handle graceful shutdown
 process.on('SIGINT', async () => {
-  stopKeepalive();
+  connection.stop();
   if (qrSession?.isOpen) await qrSession.close();
   process.exit(0);
 });
 
 process.on('SIGTERM', async () => {
-  stopKeepalive();
+  connection.stop();
   if (qrSession?.isOpen) await qrSession.close();
   process.exit(0);
 });

@@ -4,7 +4,7 @@ import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
 
 export function registerMessagesTools(
   server: McpServer,
-  getClient: () => AulaAPIClient | null
+  getClient: () => Promise<AulaAPIClient | null>
 ) {
   server.registerTool(
     'aula_get_messages',
@@ -16,7 +16,7 @@ export function registerMessagesTools(
       },
     },
     async ({ days_back, limit }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],
@@ -77,7 +77,7 @@ export function registerMessagesTools(
       },
     },
     async ({ thread_id }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],
@@ -114,7 +114,7 @@ export function registerMessagesTools(
       },
     },
     async ({ days_back }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],

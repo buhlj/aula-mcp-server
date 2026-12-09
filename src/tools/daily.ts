@@ -4,7 +4,7 @@ import { childParam, forEachChild } from './children.js';
 
 export function registerDailyTools(
   server: McpServer,
-  getClient: () => AulaAPIClient | null
+  getClient: () => Promise<AulaAPIClient | null>
 ) {
   server.registerTool(
     'aula_get_daily_overview',
@@ -13,7 +13,7 @@ export function registerDailyTools(
       inputSchema: { child: childParam },
     },
     async ({ child }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],

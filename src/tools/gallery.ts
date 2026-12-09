@@ -5,7 +5,7 @@ import { childParam, forEachChild, mergeById } from './children.js';
 
 export function registerGalleryTools(
   server: McpServer,
-  getClient: () => AulaAPIClient | null
+  getClient: () => Promise<AulaAPIClient | null>
 ) {
   server.registerTool(
     'aula_get_gallery',
@@ -19,7 +19,7 @@ export function registerGalleryTools(
       },
     },
     async ({ days_back, album_limit, media_limit, child }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],

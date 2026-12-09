@@ -84,7 +84,7 @@ export function mergeById<T extends { id: unknown }>(
   return [...byId.values()];
 }
 
-export function registerChildrenTools(server: McpServer, getClient: () => AulaAPIClient | null) {
+export function registerChildrenTools(server: McpServer, getClient: () => Promise<AulaAPIClient | null>) {
   server.registerTool(
     'aula_list_children',
     {
@@ -92,7 +92,7 @@ export function registerChildrenTools(server: McpServer, getClient: () => AulaAP
       inputSchema: {},
     },
     async () => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return { content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }], isError: true };
       }

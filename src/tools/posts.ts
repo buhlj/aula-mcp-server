@@ -5,7 +5,7 @@ import { childParam, forEachChild, mergeById } from './children.js';
 
 export function registerPostsTools(
   server: McpServer,
-  getClient: () => AulaAPIClient | null
+  getClient: () => Promise<AulaAPIClient | null>
 ) {
   server.registerTool(
     'aula_get_posts',
@@ -18,7 +18,7 @@ export function registerPostsTools(
       },
     },
     async ({ days_back, limit, child }) => {
-      const client = getClient();
+      const client = await getClient();
       if (!client) {
         return {
           content: [{ type: 'text' as const, text: 'Not authenticated. Call aula_login first.' }],
