@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
+import { childParam, forEachChild, mergeById } from './children.js';
 
 export function registerPostsTools(
   server: McpServer,
@@ -12,10 +13,11 @@ export function registerPostsTools(
       description: 'Get recent general posts from Aula (announcements, updates from school). Content is in Danish — Claude can translate.',
       inputSchema: {
         days_back: z.number().min(1).max(30).default(3).describe('Number of days to look back (default: 3)'),
-        limit: z.number().min(1).max(50).default(10).describe('Maximum number of posts to return (default: 10)'),
+        limit: z.number().min(1).max(50).default(10).describe('Maximum number of posts to return per child (default: 10)'),
+        child: childParam,
       },
     },
-    async ({ days_back, limit }) => {
+    async ({ days_back, limit, child }) => {
       const client = getClient();
       if (!client) {
         return {
@@ -25,13 +27,14 @@ export function registerPostsTools(
       }
 
       try {
-        const posts = await client.GetPosts(days_back, limit);
+        const perChild = await forEachChild(client, child, () => client.GetPosts(days_back, limit));
         return {
           content: [
             {
               type: 'text' as const,
               text: JSON.stringify(
-                posts.map((p) => ({
+                mergeById(perChild).map((p) => ({
+                  children: p.children,
                   id: p.id,
                   title: p.title,
                   body: p.content?.html,

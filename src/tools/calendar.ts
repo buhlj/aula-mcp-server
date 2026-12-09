@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
+import { childParam, forEachChild, mergeById } from './children.js';
 
 export function registerCalendarTools(
   server: McpServer,
@@ -17,9 +18,10 @@ export function registerCalendarTools(
           .enum(['all', 'all_except_lessons', 'lessons_only', 'excursions_only', 'special_events'])
           .default('all_except_lessons')
           .describe('Which event types to include (default: all_except_lessons)'),
+        child: childParam,
       },
     },
-    async ({ days_back, days_forward, filter }) => {
+    async ({ days_back, days_forward, filter, child }) => {
       const client = getClient();
       if (!client) {
         return {
@@ -29,25 +31,22 @@ export function registerCalendarTools(
       }
 
       try {
-        let events;
-        switch (filter) {
-          case 'lessons_only':
-            events = await client.GetCalendarEventsOnlyLessons(days_back, days_forward);
-            break;
-          case 'excursions_only':
-            events = await client.GetCalendarEventsOnlyExcursions(days_back, days_forward);
-            break;
-          case 'special_events':
-            events = await client.GetCalendarEventsSpecialEvents(days_back, days_forward);
-            break;
-          case 'all_except_lessons':
-            events = await client.GetCalendarEventsExceptLessons(days_back, days_forward);
-            break;
-          case 'all':
-          default:
-            events = await client.GetCalendarEvents(days_back, days_forward);
-            break;
-        }
+        const fetchEvents = () => {
+          switch (filter) {
+            case 'lessons_only':
+              return client.GetCalendarEventsOnlyLessons(days_back, days_forward);
+            case 'excursions_only':
+              return client.GetCalendarEventsOnlyExcursions(days_back, days_forward);
+            case 'special_events':
+              return client.GetCalendarEventsSpecialEvents(days_back, days_forward);
+            case 'all_except_lessons':
+              return client.GetCalendarEventsExceptLessons(days_back, days_forward);
+            case 'all':
+            default:
+              return client.GetCalendarEvents(days_back, days_forward);
+          }
+        };
+        const events = mergeById(await forEachChild(client, child, fetchEvents));
 
         return {
           content: [
@@ -55,6 +54,7 @@ export function registerCalendarTools(
               type: 'text' as const,
               text: JSON.stringify(
                 events.map((e) => ({
+                  children: e.children,
                   id: e.id,
                   title: e.title,
                   startDateTime: e.startDateTime,

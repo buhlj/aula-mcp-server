@@ -2,7 +2,7 @@ import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { SessionManager } from '../session/sessionManager.js';
 import type { QRCaptureSession } from '../browser/qrCapture.js';
-import type { AulaAPIClient } from 'aula-apiclient-ts';
+import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
 
 /**
  * Register authentication tools on the MCP server.
@@ -102,32 +102,27 @@ export function registerAuthTools(
         };
       }
 
-      const result = await qrSession.pollForAuth(120_000);
+      // Validate a candidate session by actually initializing the API client;
+      // until that succeeds, keep the browser open and keep polling.
+      const result = await qrSession.pollForAuth(120_000, async () => {
+        try {
+          await deps.initAulaClient();
+          return true;
+        } catch {
+          return false;
+        }
+      });
 
       switch (result.status) {
         case 'authenticated':
-          // Initialize the Aula client with the new session
-          try {
-            await deps.initAulaClient();
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: 'Authentication successful! Session captured and stored. You can now use any Aula data tools.',
-                },
-              ],
-            };
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            return {
-              content: [
-                {
-                  type: 'text' as const,
-                  text: `Session captured but failed to initialize Aula client: ${message}. The session may still be valid — try calling aula_session_status.`,
-                },
-              ],
-            };
-          }
+          return {
+            content: [
+              {
+                type: 'text' as const,
+                text: 'Authentication successful! Session captured and stored. You can now use any Aula data tools.',
+              },
+            ],
+          };
 
         case 'waiting':
           return {

@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
+import { childParam, forEachChild, mergeById } from './children.js';
 
 export function registerGalleryTools(
   server: McpServer,
@@ -14,9 +15,10 @@ export function registerGalleryTools(
         days_back: z.number().min(1).max(60).default(7).describe('Number of days to look back (default: 7)'),
         album_limit: z.number().min(1).max(20).default(5).describe('Maximum albums to return (default: 5)'),
         media_limit: z.number().min(1).max(50).default(10).describe('Maximum media items per album (default: 10)'),
+        child: childParam,
       },
     },
-    async ({ days_back, album_limit, media_limit }) => {
+    async ({ days_back, album_limit, media_limit, child }) => {
       const client = getClient();
       if (!client) {
         return {
@@ -26,13 +28,18 @@ export function registerGalleryTools(
       }
 
       try {
-        const albums = await client.GetGalleryAlbumMedia(album_limit, media_limit, undefined, days_back);
+        const albums = mergeById(
+          await forEachChild(client, child, () =>
+            client.GetGalleryAlbumMedia(album_limit, media_limit, undefined, days_back)
+          )
+        );
         return {
           content: [
             {
               type: 'text' as const,
               text: JSON.stringify(
                 albums.map((a) => ({
+                  children: a.children,
                   id: a.id,
                   title: a.title,
                   description: a.description,

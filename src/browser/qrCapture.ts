@@ -70,7 +70,10 @@ export class QRCaptureSession {
    * - { status: 'qr_refreshed', screenshot: string } if QR was auto-refreshed (new image)
    * - { status: 'browser_closed' } if user closed the browser window
    */
-  async pollForAuth(timeoutMs: number = 30_000): Promise<PollResult> {
+  async pollForAuth(
+    timeoutMs: number = 30_000,
+    validate?: (sessionId: string) => Promise<boolean>
+  ): Promise<PollResult> {
     if (!this.page || !this.browser) {
       return { status: 'browser_closed' };
     }
@@ -97,15 +100,20 @@ export class QRCaptureSession {
         const phpCookie = cookies.find((c: { name: string }) => c.name === 'PHPSESSID');
 
         if (phpCookie?.value) {
-          const url = this.page.url();
-          const isLoggedIn =
-            url.includes('/portal') || url.includes('#/') || !url.includes('login');
+          // Aula sets PHPSESSID before login too, so only treat it as logged in
+          // once we are on the portal (not a login route) AND the API accepts it.
+          const url: string = this.page.url();
+          const onPortal =
+            url.includes('aula.dk/portal') && !/login|mitid|unilogin|broker/i.test(url);
 
-          if (isLoggedIn) {
+          if (onPortal) {
             const sessionId = phpCookie.value;
             await this.sessionManager.setKnownAulaSessionId(sessionId);
-            await this.close();
-            return { status: 'authenticated', sessionId };
+            const ok = validate ? await validate(sessionId).catch(() => false) : true;
+            if (ok) {
+              await this.close();
+              return { status: 'authenticated', sessionId };
+            }
           }
         }
       } catch {

@@ -28,6 +28,7 @@ import { registerGalleryTools } from './tools/gallery.js';
 import { registerPeopleTools } from './tools/people.js';
 import { registerMeebookTools } from './tools/meebook.js';
 import { registerAttachmentTools } from './tools/attachments.js';
+import { registerChildrenTools } from './tools/children.js';
 
 // ── Shared State ──────────────────────────────────────────────────────
 
@@ -105,28 +106,34 @@ function stopKeepalive() {
 
 // ── MCP Server Setup ──────────────────────────────────────────────────
 
-const server = new McpServer({
-  name: 'aula',
-  version: '1.0.0',
-});
+// Builds an MCP server with all tools registered. All instances share the
+// module-level Aula session, so HTTP mode can create one per request.
+function createMcpServer(): McpServer {
+  const server = new McpServer({
+    name: 'aula',
+    version: '1.0.0',
+  });
 
-// Register all tool groups
-registerAuthTools(server, {
-  sessionManager,
-  getQRSession: () => qrSession!,
-  setQRSession: (session) => { qrSession = session; },
-  getAulaClient: () => aulaClient,
-  initAulaClient,
-});
+  registerAuthTools(server, {
+    sessionManager,
+    getQRSession: () => qrSession!,
+    setQRSession: (session) => { qrSession = session; },
+    getAulaClient: () => aulaClient,
+    initAulaClient,
+  });
 
-registerPostsTools(server, () => aulaClient);
-registerMessagesTools(server, () => aulaClient);
-registerCalendarTools(server, () => aulaClient);
-registerDailyTools(server, () => aulaClient);
-registerGalleryTools(server, () => aulaClient);
-registerPeopleTools(server, () => aulaClient);
-registerMeebookTools(server, () => aulaClient);
-registerAttachmentTools(server);
+  registerPostsTools(server, () => aulaClient);
+  registerMessagesTools(server, () => aulaClient);
+  registerCalendarTools(server, () => aulaClient);
+  registerDailyTools(server, () => aulaClient);
+  registerGalleryTools(server, () => aulaClient);
+  registerPeopleTools(server, () => aulaClient);
+  registerMeebookTools(server, () => aulaClient);
+  registerAttachmentTools(server);
+  registerChildrenTools(server, () => aulaClient);
+
+  return server;
+}
 
 // ── Startup ───────────────────────────────────────────────────────────
 
@@ -142,9 +149,16 @@ async function main() {
     }
   }
 
+  const useHttp = process.argv.includes('--http') || process.env.MCP_TRANSPORT === 'http';
+  if (useHttp) {
+    const { startHttpServer } = await import('./http.js');
+    await startHttpServer(createMcpServer);
+    return;
+  }
+
   // Connect via stdio transport (how Claude Desktop communicates with MCP servers)
   const transport = new StdioServerTransport();
-  await server.connect(transport);
+  await createMcpServer().connect(transport);
 }
 
 // Handle graceful shutdown

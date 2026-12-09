@@ -1,5 +1,6 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
+import { childParam, forEachChild } from './children.js';
 
 export function registerDailyTools(
   server: McpServer,
@@ -8,10 +9,10 @@ export function registerDailyTools(
   server.registerTool(
     'aula_get_daily_overview',
     {
-      description: "Get today's daily overview for your child (attendance status, check-in/out times, notes).",
-      inputSchema: {},
+      description: "Get today's daily overview per child (attendance status, check-in/out times, notes).",
+      inputSchema: { child: childParam },
     },
-    async () => {
+    async ({ child }) => {
       const client = getClient();
       if (!client) {
         return {
@@ -20,20 +21,13 @@ export function registerDailyTools(
         };
       }
 
-      if (!client.CurrentChild) {
-        return {
-          content: [{ type: 'text' as const, text: 'No child selected. Re-authenticate with aula_login.' }],
-          isError: true,
-        };
-      }
-
       try {
-        const overview = await client.GetDailyOverview(client.CurrentChild.id);
+        const perChild = await forEachChild(client, child, (c) => client.GetDailyOverview(c.id));
         return {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify(overview, null, 2),
+              text: JSON.stringify(perChild.map(({ child, result }) => ({ child, overview: result })), null, 2),
             },
           ],
         };
