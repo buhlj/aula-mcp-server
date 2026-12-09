@@ -13,6 +13,11 @@
   "scripts": {
     "build": "tsup",
     "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "start:http": "node dist/index.js --http",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test \"test/*.test.ts\"",
+    "test:unit": "tsx --test test/connection.test.ts test/groups.test.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -46,5 +51,8 @@
     "tsup": "^8.5.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
