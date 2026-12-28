@@ -7,8 +7,7 @@
   scripts\run-server.ps1 (hidden) at logon. Windows restarts the task if it
   fails, and run-server.ps1 restarts the server if it exits.
 
-  The task runs in your own desktop session on purpose: aula_login opens a
-  Chrome window for the MitID QR code, which needs a desktop.
+  Only for running without Docker; the container starts by itself.
 
   With -Funnel it also publishes the server with Tailscale Funnel
   ("tailscale funnel --bg"), which Tailscale keeps across reboots.

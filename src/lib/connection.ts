@@ -3,13 +3,14 @@
  *
  * - On start, restores the stored session (retrying while the network is not
  *   up yet, e.g. right after Windows boots).
- * - A keepalive timer pings Aula; transient failures are retried, and only a
- *   real "session invalid" answer marks the session expired.
+ * - A keepalive timer pings Aula; transient failures are retried. When Aula
+ *   says the session is invalid, init() opens a new one from the stored tokens.
  * - When the client is lost for a transient reason, reconnects with
  *   exponential backoff, and also on demand when a tool needs the client.
  *
- * A dead session cannot be revived without a new MitID scan; in that state
- * getClient() returns null and the tools tell Claude to call aula_login.
+ * Only when init() reports that a login is required (Aula refused the refresh
+ * token) is the login marked expired; getClient() then returns null and the
+ * tools tell Claude to call aula_login.
  *
  * Kept free of runtime dependencies so it can be unit tested with fakes.
  */
@@ -17,14 +18,17 @@
 export type ConnectionState = 'disconnected' | 'connecting' | 'connected' | 'expired';
 
 export interface ConnectionDeps<C> {
-  /** Create and log in a new client from the stored session. */
+  /** Open a new session from the stored tokens and create a client for it. */
   init: () => Promise<C>;
   /** Cheap request that proves the session still works. */
   ping: (client: C) => Promise<void>;
-  /** True when a session is stored and not marked expired. */
+  /** True when a login is stored and not marked expired. */
   hasStoredSession: () => boolean;
   markExpired: () => void;
   isSessionInvalid: (err: unknown) => boolean;
+  isLoginRequired: (err: unknown) => boolean;
+  errorMessage?: (err: unknown) => string;
+  now?: () => number;
   onPinged?: () => void;
   log?: (msg: string) => void;
   /** Timer hooks, replaceable in tests. Return a cancel function. */
@@ -39,6 +43,8 @@ export interface ConnectionOptions {
   maxBackoffMs?: number;
   /** How long a tool call waits for an on-demand reconnect. */
   connectTimeoutMs?: number;
+  /** A tool call checks the session first when it was last proven longer ago than this. */
+  verifyAfterMs?: number;
 }
 
 const defaultSetTimer = (fn: () => void, ms: number) => {
@@ -60,6 +66,8 @@ export class ConnectionManager<C> {
   private _state: ConnectionState = 'disconnected';
   private inflight: Promise<C | null> | null = null;
   private failures = 0;
+  private lastOk = 0;
+  private pinging: Promise<void> | null = null;
   private cancelRetry: (() => void) | null = null;
   private cancelKeepalive: (() => void) | null = null;
   private _lastError: string | null = null;
@@ -70,6 +78,7 @@ export class ConnectionManager<C> {
       baseBackoffMs: 5_000,
       maxBackoffMs: 5 * 60_000,
       connectTimeoutMs: 20_000,
+      verifyAfterMs: 2 * 60_000,
       ...opts,
     };
   }
@@ -109,6 +118,7 @@ export class ConnectionManager<C> {
     this.client = client;
     this._state = 'connected';
     this.failures = 0;
+    this.lastOk = this.now();
     this._lastError = null;
     this.cancelRetry?.();
     this.cancelRetry = null;
@@ -116,12 +126,13 @@ export class ConnectionManager<C> {
   }
 
   /**
-   * The client for a tool call. Reconnects on demand when the session is
-   * stored but the client was lost; returns null when a new login is needed
-   * or the reconnect did not finish within connectTimeoutMs.
+   * The client for a tool call. Checks a session that has been idle, so one
+   * that died since the last ping is replaced before the tool uses it, and
+   * reconnects on demand when the client was lost. Returns null when a new
+   * login is needed or this did not finish within connectTimeoutMs.
    */
   async getClient(): Promise<C | null> {
-    if (this.client) return this.client;
+    if (this.client && this.now() - this.lastOk < this.opts.verifyAfterMs) return this.client;
     if (!this.deps.hasStoredSession()) {
       this._state = 'expired';
       return null;
@@ -131,10 +142,18 @@ export class ConnectionManager<C> {
       timer = (this.deps.setTimer ?? defaultSetTimer)(() => resolve(null), this.opts.connectTimeoutMs);
     });
     try {
-      return await Promise.race([this.connect(), timeout]);
+      const ready = this.client ? this.keepaliveTick().then(() => this.client ?? this.connect()) : this.connect();
+      return await Promise.race([ready, timeout]);
     } finally {
       (timer as (() => void) | null)?.();
     }
+  }
+
+  /** Drop the current client and connect with newly stored tokens. */
+  async reconnect(): Promise<C | null> {
+    await this.inflight; // an attempt that began with the old tokens
+    this.client = null;
+    return this.connect();
   }
 
   /** Single-flight connect; concurrent callers share one attempt. */
@@ -161,8 +180,15 @@ export class ConnectionManager<C> {
     return this.inflight;
   }
 
-  /** One keepalive round. Public so tests can drive it. */
-  async keepaliveTick(): Promise<void> {
+  /** One keepalive round; concurrent callers share it. */
+  keepaliveTick(): Promise<void> {
+    this.pinging ??= this.runKeepalive().finally(() => {
+      this.pinging = null;
+    });
+    return this.pinging;
+  }
+
+  private async runKeepalive(): Promise<void> {
     const client = this.client;
     if (!client) {
       // Lost for a transient reason: try again (cheap no-op when expired).
@@ -174,9 +200,16 @@ export class ConnectionManager<C> {
     try {
       await this.deps.ping(client);
       this.failures = 0;
+      this.lastOk = this.now();
       this._lastError = null;
       this.deps.onPinged?.();
     } catch (err) {
+      if (this.deps.isSessionInvalid(err)) {
+        this.log('Aula ended the session; opening a new one');
+        this.client = null;
+        await this.connect();
+        return;
+      }
       this.handleFailure(err, 'ping');
     }
   }
@@ -187,9 +220,9 @@ export class ConnectionManager<C> {
   }
 
   private handleFailure(err: unknown, during: 'connect' | 'ping'): void {
-    this._lastError = err instanceof Error ? err.message : String(err);
-    if (this.deps.isSessionInvalid(err)) {
-      this.log(`Aula session is no longer valid (${during}); a new MitID login is needed`);
+    this._lastError = this.deps.errorMessage?.(err) ?? (err instanceof Error ? err.message : String(err));
+    if (this.deps.isLoginRequired(err)) {
+      this.log('Aula no longer accepts the stored login; a new MitID login is needed');
       this.client = null;
       this._state = 'expired';
       this.failures = 0;
@@ -222,6 +255,10 @@ export class ConnectionManager<C> {
     this.cancelKeepalive = (this.deps.setRepeating ?? defaultSetRepeating)(() => {
       void this.keepaliveTick();
     }, this.opts.keepaliveMs);
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
   }
 
   private log(msg: string): void {

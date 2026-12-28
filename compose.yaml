@@ -1,0 +1,37 @@
+# Aula MCP server. Tailscale Funnel on the host forwards to 127.0.0.1:7878.
+name: aula-mcp
+
+services:
+  aula-mcp:
+    build: .
+    image: aula-mcp-server:local
+    restart: unless-stopped
+    init: true
+    env_file: .env
+    environment:
+      # Fixed inside the container, whatever .env says for running without Docker.
+      AULA_MCP_HOST: 0.0.0.0
+      AULA_MCP_PORT: 7878
+      AULA_DATA_DIR: /data
+      TZ: Europe/Copenhagen
+    ports:
+      # Local only. Do not remove 127.0.0.1.
+      - "127.0.0.1:${AULA_MCP_PORT:-7878}:7878"
+    volumes:
+      # Holds the Aula login. "docker compose down -v" deletes it.
+      - data:/data
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:

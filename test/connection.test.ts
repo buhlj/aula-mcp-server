@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ConnectionManager, type ConnectionDeps } from '../src/lib/connection.js';
-import { isSessionInvalidError } from '../src/lib/errors.js';
+import { errorMessage, isLoginRequiredError, isSessionInvalidError } from '../src/lib/errors.js';
 
 class InvalidSession extends Error {
   httpStatus = 403;
@@ -11,10 +11,14 @@ class InvalidSession extends Error {
   }
 }
 
+class LoginRequired extends Error {
+  override name = 'LoginRequiredError';
+}
+
 /** Fake timers: nothing runs until the test fires it. */
 function harness(overrides: Partial<ConnectionDeps<string>> = {}) {
   const timers: { fn: () => void; ms: number; cancelled: boolean }[] = [];
-  const state = { stored: true, expiredMarks: 0, pings: 0, inits: 0 };
+  const state = { stored: true, expiredMarks: 0, pings: 0, inits: 0, now: 1_000_000 };
   const deps: ConnectionDeps<string> = {
     init: async () => {
       state.inits++;
@@ -29,6 +33,8 @@ function harness(overrides: Partial<ConnectionDeps<string>> = {}) {
       state.stored = false;
     },
     isSessionInvalid: isSessionInvalidError,
+    isLoginRequired: isLoginRequiredError,
+    now: () => state.now,
     setTimer: (fn, ms) => {
       const t = { fn, ms, cancelled: false };
       timers.push(t);
@@ -39,7 +45,7 @@ function harness(overrides: Partial<ConnectionDeps<string>> = {}) {
     setRepeating: () => () => {},
     ...overrides,
   };
-  const conn = new ConnectionManager(deps, { keepaliveMs: 1000, baseBackoffMs: 100, maxBackoffMs: 1000, connectTimeoutMs: 50 });
+  const conn = new ConnectionManager(deps, { keepaliveMs: 1000, baseBackoffMs: 100, maxBackoffMs: 1000, connectTimeoutMs: 50, verifyAfterMs: 500 });
   const pending = () => timers.filter((t) => !t.cancelled);
   return { conn, state, timers, pending };
 }
@@ -79,10 +85,10 @@ test('network error at startup keeps the session and schedules a retry', async (
   assert.equal(conn.state, 'connected');
 });
 
-test('an invalid-session answer marks the session expired and stops retrying', async () => {
+test('a refused refresh token marks the login expired and stops retrying', async () => {
   const { conn, state, pending } = harness({
     init: async () => {
-      throw new InvalidSession();
+      throw new LoginRequired();
     },
   });
   assert.equal(await conn.start(), null);
@@ -114,7 +120,7 @@ test('one failed ping keeps the client; three drop it and schedule a reconnect',
   assert.equal(pending().length, 1);
 });
 
-test('a ping answered with invalid session expires immediately', async () => {
+test('a dead session is replaced at the next ping without a new login', async () => {
   const { conn, state } = harness({
     ping: async () => {
       throw new InvalidSession();
@@ -122,9 +128,33 @@ test('a ping answered with invalid session expires immediately', async () => {
   });
   await conn.start();
   await conn.keepaliveTick();
-  assert.equal(conn.state, 'expired');
-  assert.equal(conn.current, null);
-  assert.equal(state.expiredMarks, 1);
+  assert.equal(conn.state, 'connected');
+  assert.equal(state.inits, 2);
+  assert.equal(state.expiredMarks, 0);
+});
+
+test('a tool call after idle time gets a new session when the old one died', async () => {
+  const { conn, state } = harness({
+    init: async () => `client${++state.inits}`,
+    ping: async () => {
+      throw new InvalidSession();
+    },
+  });
+  await conn.start();
+  assert.equal(await conn.getClient(), 'client1', 'recently proven: no check');
+  state.now += 501;
+  assert.equal(await conn.getClient(), 'client2');
+});
+
+test('reconnect replaces a working client', async () => {
+  const { conn, state } = harness();
+  await conn.start();
+  assert.equal(await conn.reconnect(), 'client');
+  assert.equal(state.inits, 2);
+});
+
+test('error messages do not contain the session id', () => {
+  assert.equal(errorMessage(new Error('Invalid session. [SessionId: secret123]')), 'Invalid session.');
 });
 
 test('getClient reconnects on demand and concurrent callers share one attempt', async () => {
@@ -164,7 +194,7 @@ test('getClient returns null when a new login is needed', async () => {
 test('setClient after a MitID login resets the state', async () => {
   const { conn } = harness({
     init: async () => {
-      throw new InvalidSession();
+      throw new LoginRequired();
     },
   });
   await conn.start();

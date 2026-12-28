@@ -1,4 +1,5 @@
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { errorMessage } from '../lib/errors.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
 import { childParam, forEachChild } from './children.js';
 
@@ -27,7 +28,7 @@ export function registerMeebookTools(
             return await client.getMeeBookInformation();
           } catch (err) {
             // A child whose school doesn't use MeeBook shouldn't fail the whole call
-            return { error: err instanceof Error ? err.message : String(err) };
+            return { error: errorMessage(err) };
           }
         });
         return {
@@ -39,7 +40,7 @@ export function registerMeebookTools(
           ],
         };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         return {
           content: [{ type: 'text' as const, text: `Failed to fetch MeeBook data: ${message}` }],
           isError: true,

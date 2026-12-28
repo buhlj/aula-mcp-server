@@ -1,27 +1,28 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { SessionManager } from '../session/sessionManager.js';
-import type { QRCaptureSession } from '../browser/qrCapture.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
 import type { ConnectionManager } from '../lib/connection.js';
-import { isSessionInvalidError, errorMessage } from '../lib/errors.js';
+import { createLoginRequest, exchangeCode, parseCallbackUrl } from '../lib/oauth.js';
+import { errorMessage, isLoginRequiredError } from '../lib/errors.js';
+
+/** Started logins: state → PKCE verifier. In memory only. */
+const pendingLogins = new Map<string, { verifier: string; startedAt: number }>();
+const LOGIN_TTL_MS = 30 * 60_000;
 
 /**
  * Register authentication tools on the MCP server.
  *
  * Tools:
- * - aula_login: Start MitID auth flow, returns QR screenshot or "already authenticated"
- * - aula_check_auth: Poll for completed QR scan, returns status
+ * - aula_login: Returns a MitID login link, or "already authenticated"
+ * - aula_complete_login: Finishes the login with the address the browser ended on
  * - aula_session_status: Lightweight check if session is valid
  */
 export function registerAuthTools(
   server: McpServer,
   deps: {
     sessionManager: SessionManager;
-    getQRSession: () => QRCaptureSession;
-    setQRSession: (session: QRCaptureSession) => void;
     getAulaClient: () => Promise<AulaAPIClient | null>;
-    initAulaClient: () => Promise<AulaAPIClient>;
     connection: ConnectionManager<AulaAPIClient>;
   }
 ) {
@@ -29,7 +30,7 @@ export function registerAuthTools(
   server.registerTool(
     'aula_login',
     {
-      description: 'Start Aula authentication. If a valid session exists, confirms it. Otherwise opens a Chrome window with the MitID QR code and returns a screenshot for you to scan with your phone.',
+      description: 'Start Aula authentication. If a valid session exists, confirms it. Otherwise returns a login link for the user to open in their own browser; finish with aula_complete_login. Sessions renew themselves, so this is rarely needed.',
       inputSchema: {},
     },
     async () => {
@@ -59,118 +60,85 @@ export function registerAuthTools(
             isError: true,
           };
         }
-        // Session was rejected by Aula — fall through to QR flow
+        // Session was rejected by Aula — fall through to a new login
       }
 
-      // Need fresh authentication — launch browser and capture QR
-      try {
-        const { QRCaptureSession } = await import('../browser/qrCapture.js');
-        const qrSession = new QRCaptureSession(deps.sessionManager);
-        deps.setQRSession(qrSession);
-
-        const screenshotBase64 = await qrSession.launchAndCaptureQR();
-
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'A Chrome window has opened with the Aula/MitID login page. The user needs to complete a few manual steps (click login, enter username, then scan the QR code with MitID). IMPORTANT: Immediately call aula_check_auth now WITHOUT waiting for the user to message you. The user will be busy in the browser. Keep calling aula_check_auth until it returns "authenticated" or "browser_closed".',
-            },
-            {
-              type: 'image' as const,
-              data: screenshotBase64,
-              mimeType: 'image/png',
-            },
-          ],
-        };
-      } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
-        return {
-          content: [{ type: 'text' as const, text: `Failed to start login flow: ${message}` }],
-          isError: true,
-        };
+      const now = Date.now();
+      for (const [state, login] of pendingLogins) {
+        if (now - login.startedAt > LOGIN_TTL_MS) pendingLogins.delete(state);
       }
+      const login = createLoginRequest();
+      pendingLogins.set(login.state, { verifier: login.verifier, startedAt: now });
+
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: `A MitID login is needed. Give the user this link and these steps:
+
+${login.url}
+
+1. Open the link in a browser, preferably on a computer (on a phone the Aula app may take over the last step).
+2. Log in with MitID as a guardian.
+3. The browser ends on an almost empty page with a "Fortsæt login" button. That is expected; do not press it.
+4. Copy the whole address from the address bar (it starts with https://app-private.aula.dk or https://app-redirect.aula.dk) and paste it here right away; it works once and only for a short time.
+
+Then call aula_complete_login with that address.`,
+          },
+        ],
+      };
     }
   );
 
-  // ── aula_check_auth ─────────────────────────────────────────────────
+  // ── aula_complete_login ─────────────────────────────────────────────
   server.registerTool(
-    'aula_check_auth',
+    'aula_complete_login',
     {
-      description: 'Check if the MitID QR code was scanned and authentication completed. Call this after aula_login. May return a refreshed QR screenshot if the previous one expired.',
-      inputSchema: {},
+      description: 'Finish a login started with aula_login, using the address the browser ended on after MitID.',
+      inputSchema: {
+        callback_url: z
+          .string()
+          .describe('The full address, starting with https://app-private.aula.dk or https://app-redirect.aula.dk'),
+      },
     },
-    async () => {
-      const qrSession = deps.getQRSession();
-      if (!qrSession || !qrSession.isOpen) {
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: 'No authentication flow in progress. Call aula_login first.',
-            },
-          ],
-          isError: true,
-        };
+    async ({ callback_url }) => {
+      const fail = (text: string) => ({ content: [{ type: 'text' as const, text }], isError: true });
+
+      const callback = parseCallbackUrl(callback_url);
+      if (!callback) {
+        return fail('That address has no login code. It must be the full address the browser ended on after MitID.');
+      }
+      const login = pendingLogins.get(callback.state);
+      if (!login || Date.now() - login.startedAt > LOGIN_TTL_MS) {
+        return fail('That address does not belong to a login in progress. Call aula_login and use the new link.');
       }
 
-      // Validate a candidate session by actually initializing the API client;
-      // until that succeeds, keep the browser open and keep polling.
-      const result = await qrSession.pollForAuth(120_000, async () => {
-        try {
-          await deps.initAulaClient();
-          return true;
-        } catch {
-          return false;
-        }
-      });
-
-      switch (result.status) {
-        case 'authenticated':
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'Authentication successful! Session captured and stored. You can now use any Aula data tools.',
-              },
-            ],
-          };
-
-        case 'waiting':
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'Still waiting for the user to complete authentication in the browser. IMPORTANT: Call aula_check_auth again immediately — do NOT wait for a user message. The user is busy with the MitID flow in the Chrome window.',
-              },
-            ],
-          };
-
-        case 'qr_refreshed':
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'The QR code was refreshed (the previous one expired). Here is the updated QR. IMPORTANT: Call aula_check_auth again immediately — do NOT wait for a user message.',
-              },
-              {
-                type: 'image' as const,
-                data: result.screenshot,
-                mimeType: 'image/png',
-              },
-            ],
-          };
-
-        case 'browser_closed':
-          return {
-            content: [
-              {
-                type: 'text' as const,
-                text: 'The authentication browser window was closed. Call aula_login to start a new authentication flow.',
-              },
-            ],
-          };
+      try {
+        const tokens = await exchangeCode(callback.code, login.verifier);
+        pendingLogins.delete(callback.state);
+        deps.sessionManager.startLogin(tokens);
+      } catch (err) {
+        return fail(
+          isLoginRequiredError(err)
+            ? 'Aula refused the login code; it has expired or was already used. Call aula_login and try again.'
+            : `Could not finish the login: ${errorMessage(err)}. Try the same address again.`
+        );
       }
+
+      const client = await deps.connection.reconnect();
+      if (!client) {
+        return fail(
+          `The login is stored, but Aula could not be reached (${deps.connection.lastError || 'no answer'}). The server keeps trying by itself.`
+        );
+      }
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: 'Logged in to Aula. The session now renews itself. You can use all Aula tools.',
+          },
+        ],
+      };
     }
   );
 
@@ -184,12 +152,12 @@ export function registerAuthTools(
     async () => {
       const session = deps.sessionManager.getSession();
 
-      if (!session || !session.phpsessid) {
+      if (!session?.tokens) {
         return {
           content: [
             {
               type: 'text' as const,
-              text: JSON.stringify({ authenticated: false, reason: 'No session stored' }),
+              text: JSON.stringify({ authenticated: false, reason: 'No login stored. Call aula_login.' }),
             },
           ],
         };
@@ -210,7 +178,8 @@ export function registerAuthTools(
         };
       }
 
-      // Try a live ping (reconnects automatically if the client was lost)
+      // Prove the session with a live request; a dead one is replaced on the way
+      await deps.connection.keepaliveTick();
       const client = await deps.getAulaClient();
       if (!client) {
         const expired = deps.connection.state === 'expired';
@@ -222,7 +191,7 @@ export function registerAuthTools(
                 authenticated: false,
                 connection: deps.connection.state,
                 reason: expired
-                  ? 'Session was rejected by Aula. Call aula_login.'
+                  ? 'Aula no longer accepts the stored login. Call aula_login.'
                   : `Aula not reachable right now; reconnecting automatically. Last error: ${deps.connection.lastError || 'none'}`,
                 sessionAge: deps.sessionManager.getSessionAge(),
               }),
@@ -231,40 +200,21 @@ export function registerAuthTools(
         };
       }
 
-      try {
-        await client.PingAula();
-        deps.sessionManager.updateLastPinged();
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify({
-                authenticated: true,
-                connection: deps.connection.state,
-                sessionAge: deps.sessionManager.getSessionAge(),
-                lastPinged: new Date(Date.now()).toISOString(),
-              }),
-            },
-          ],
-        };
-      } catch (err) {
-        const invalid = isSessionInvalidError(err);
-        if (invalid) deps.sessionManager.markExpired();
-        return {
-          content: [
-            {
-              type: 'text' as const,
-              text: JSON.stringify({
-                authenticated: false,
-                reason: invalid
-                  ? 'Session expired. Call aula_login.'
-                  : `Ping failed (${errorMessage(err)}); session kept, will retry automatically.`,
-                sessionAge: deps.sessionManager.getSessionAge(),
-              }),
-            },
-          ],
-        };
-      }
+      const lastError = deps.connection.lastError;
+      return {
+        content: [
+          {
+            type: 'text' as const,
+            text: JSON.stringify({
+              authenticated: true,
+              connection: deps.connection.state,
+              ...(lastError && { warning: `Last check failed: ${lastError}. Retrying automatically.` }),
+              loginAge: deps.sessionManager.getSessionAge(),
+              lastPinged: new Date(deps.sessionManager.getSession()?.lastPinged ?? 0).toISOString(),
+            }),
+          },
+        ],
+      };
     }
   );
 }

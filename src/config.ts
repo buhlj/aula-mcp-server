@@ -48,10 +48,6 @@ export const config = {
   projectRoot,
   dataDir: resolveDataDir(),
 
-  browser: {
-    executablePath: process.env.BROWSER_EXECUTABLE_PATH || '',
-  },
-
   aula: {
     childName: process.env.AULA_CHILD_NAME || '',
     institutionName: process.env.AULA_INSTITUTION_NAME || '',

@@ -5,8 +5,8 @@ An [MCP (Model Context Protocol)](https://modelcontextprotocol.io) server that g
 This is a fork of [ilenhart/aula-mcp-server](https://github.com/ilenhart/aula-mcp-server) that adds:
 
 - **Remote use** from claude.ai and the Claude mobile app: an HTTP mode published with **Tailscale Funnel**
-- **Automatic reconnect**: the stored Aula session is restored after a restart and reconnected after network drops; only a real "session expired" from Aula needs a new MitID scan
-- **Autostart on Windows**, with a supervisor that restarts the server if it stops
+- **A login that renews itself**: the server stores a refresh token and opens a new Aula session when the old one dies; MitID is only needed again if Aula refuses that token
+- **Docker**: runs as a container that starts with Docker, without a browser inside
 - **Several children**: every data tool takes a `child` parameter
 - **Groups and class members** (`aula_list_groups`, `aula_get_class_members`)
 - **Automated tests** and CI on Linux and Windows
@@ -14,8 +14,9 @@ This is a fork of [ilenhart/aula-mcp-server](https://github.com/ilenhart/aula-mc
 ## Contents
 
 - [How it fits together](#how-it-fits-together)
-- [Setup on Windows with Tailscale Funnel](#setup-on-windows-with-tailscale-funnel)
-- [Start automatically and reconnect](#start-automatically-and-reconnect)
+- [Setup with Docker and Tailscale Funnel](#setup-with-docker-and-tailscale-funnel)
+- [Login and reconnect](#login-and-reconnect)
+- [Without Docker](#without-docker)
 - [Local use with Claude Desktop (stdio)](#local-use-with-claude-desktop-stdio)
 - [Tools](#tools)
 - [Configuration](#configuration)
@@ -28,48 +29,28 @@ This is a fork of [ilenhart/aula-mcp-server](https://github.com/ilenhart/aula-mc
 Claude (web / phone / desktop)
         │  HTTPS  https://<pc>.<tailnet>.ts.net/mcp/<token>
         ▼
-Tailscale Funnel  ──►  http://127.0.0.1:7878  (this server, on your PC)
-                                │  your Aula session (PHPSESSID)
+Tailscale Funnel  ──►  http://127.0.0.1:7878  (the container, on your PC)
+                                │  your Aula session, renewed with a refresh token
                                 ▼
                             aula.dk
 ```
 
-The server runs on your own PC. Funnel gives it a public HTTPS address; a long random token in the URL keeps others out. Your Aula session never leaves the PC.
+The server runs on your own PC. Funnel gives it a public HTTPS address; a long random token in the URL keeps others out. Your Aula tokens stay on the PC, in the Docker volume `aula-mcp_data`.
 
-## Setup on Windows with Tailscale Funnel
+## Setup with Docker and Tailscale Funnel
 
 ### 1. Prerequisites
 
-- **Node.js 20+** – <https://nodejs.org>
-- **Google Chrome** – used once per login to show the MitID QR code
-- **Git**
-- A **MitID** login with access to your children on Aula
+- **Docker** – on Windows, Docker Desktop set to start when you sign in
+- A **MitID** login as a guardian on Aula
 - **Tailscale** – <https://tailscale.com/download/windows>, signed in
 
-### 2. Get the code and build it
+### 2. Get the code
 
 ```powershell
-cd C:\projects
-git clone https://github.com/buhlj/aula-mcp-server.git aula-mcp
-cd aula-mcp
-npm install
-npm run build
-npm test          # optional: runs the test suite
+git clone https://github.com/buhlj/aula-mcp-server.git
+cd aula-mcp-server
 ```
-
-Already have the original running? Point the existing folder at this fork instead:
-
-```powershell
-cd C:\projects\aula-mcp\server
-git remote set-url origin https://github.com/buhlj/aula-mcp-server.git
-git fetch origin
-git stash            # keeps any local edits aside
-git checkout -B main origin/main
-npm install
-npm run build
-```
-
-Your `.env` and `data\` folder (with `session.json`) are not in git, so they are kept.
 
 ### 3. Configure `.env`
 
@@ -78,29 +59,20 @@ copy .env.example .env
 notepad .env
 ```
 
-Set at least:
-
-```ini
-BROWSER_EXECUTABLE_PATH=C:\Program Files\Google\Chrome\Application\chrome.exe
-AULA_MCP_TOKEN=<at least 24 random characters>
-AULA_MCP_PORT=7878
-```
-
-Make a token in PowerShell:
+Set `AULA_MCP_TOKEN` to at least 24 random characters:
 
 ```powershell
 -join ((48..57)+(65..90)+(97..122) | Get-Random -Count 40 | % {[char]$_})
 ```
 
-### 4. Test it locally
+### 4. Build and start
 
 ```powershell
-npm run start:http
-# in a second window:
-curl http://127.0.0.1:7878/health      # → ok
+docker compose up -d --build --wait    # the build also runs the tests
+curl.exe http://127.0.0.1:7878/health  # → ok
 ```
 
-Stop it with Ctrl+C when it works.
+Run the same first command after an update. `docker compose logs --tail 100` shows the log.
 
 ### 5. Turn on Tailscale Funnel
 
@@ -125,40 +97,32 @@ The token in the path is how the server knows the request is yours, so treat the
 
 ### 7. Log in to Aula once
 
-Ask Claude: **"Log me into Aula"**. Chrome opens on the PC with the MitID QR code (Claude also shows it); scan it with the MitID app. The session is saved in `data\session.json` and kept alive.
+Ask Claude: **"Log me into Aula"**. Claude gives you a link. Open it, preferably on a computer, and log in with MitID. The browser ends on an almost empty page with a "Fortsæt login" button. Do not press it; copy the whole address from the address bar and paste it to Claude. The address holds a one-time code that only this server can use, and only for a short time.
 
-## Start automatically and reconnect
+## Login and reconnect
 
-Install the autostart task once (from the project folder, in a normal – not admin – PowerShell):
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1 -Funnel
-```
-
-This:
-
-- registers the scheduled task **"Aula MCP Server"** that starts at your Windows logon (30 s delay so the network is up);
-- runs `scripts\run-server.ps1`, a small supervisor that restarts the server 10 s after it stops, and writes everything to `data\server.log` (rotated at 5 MB);
-- tells Windows to restart the task if it fails (every minute, no time limit);
-- with `-Funnel`, runs `tailscale funnel --bg <port>` so the public address stays the same.
-
-The task runs in your desktop session because the MitID login needs a visible Chrome window. For a PC that should come back on its own after a power cut, turn on automatic sign-in for your Windows user and stop the PC from sleeping (`powercfg /change standby-timeout-ac 0`).
-
-What happens on its own:
+The login uses the same OAuth flow as the Aula mobile app. This is unofficial, so Aula can change or block it. How long an unused refresh token lasts is not documented; the server renews it while it runs.
 
 | Situation | What the server does |
 |-----------|----------------------|
-| PC/server restarts | Restores the session from `data\session.json`; retries with backoff (5 s → 5 min) until the network and Aula answer |
-| Network or Aula briefly down | Keeps the session, keeps the last client through one or two failed pings, then reconnects with backoff |
-| A tool is called while reconnecting | Waits up to 20 s for the reconnect, then answers that Aula is unreachable (the session is kept) |
-| Aula says the session is invalid | Marks it expired; Claude must call `aula_login` and you scan a new QR code |
-| Claude can't reach the server | Claude's connector reconnects by itself once the PC and Funnel are back; the URL does not change |
+| PC or container restarts | Opens a new session with the stored tokens; retries with backoff (5 s → 5 min) until Aula answers |
+| Aula ends the session | Opens a new one at the next keepalive, or before a tool call after 2 minutes of idle time |
+| The access token runs out | Swaps the refresh token for a new pair and stores it before using it |
+| Network or Aula briefly down | Keeps the login and reconnects with backoff |
+| Aula refuses the refresh token | Marks the login expired; ask Claude to log you in again |
 
-Remove it again with:
+Each refresh token works once, so never run two servers on copies of the same data. `docker compose down` keeps the login; `docker compose down -v` deletes it.
+
+## Without Docker
+
+With Node.js 20+: `npm install`, `npm run build`, then `npm run start:http`. To start it when you sign in to Windows:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\uninstall-autostart.ps1          # add -Funnel to also turn Funnel off
+powershell -ExecutionPolicy Bypass -File scripts\install-autostart.ps1     # add -Funnel to publish it
+powershell -ExecutionPolicy Bypass -File scripts\uninstall-autostart.ps1   # remove it again
 ```
+
+Do not use this together with the container; both use port 7878.
 
 ## Local use with Claude Desktop (stdio)
 
@@ -169,10 +133,7 @@ Without HTTP mode, Claude Desktop can start the server itself. In `%APPDATA%\Cla
   "mcpServers": {
     "aula": {
       "command": "node",
-      "args": ["C:/projects/aula-mcp/dist/index.js"],
-      "env": {
-        "BROWSER_EXECUTABLE_PATH": "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe"
-      }
+      "args": ["C:/projects/aula-mcp/server/dist/index.js"]
     }
   }
 }
@@ -186,8 +147,8 @@ Every data tool takes an optional `child` (first name, partial match, or `all`; 
 
 | Tool | Description |
 |------|-------------|
-| `aula_login` | Confirms the existing session, or opens Chrome with the MitID QR code |
-| `aula_check_auth` | Polls until the QR code has been scanned |
+| `aula_login` | Confirms the existing login, or gives a MitID login link |
+| `aula_complete_login` | Finishes the login with the address the browser ended on |
 | `aula_session_status` | Session and connection state (`connected`, `connecting`, `disconnected`, `expired`) |
 
 ### School data
@@ -215,10 +176,9 @@ Set in `.env` (or the `env` block of a Claude Desktop config).
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `BROWSER_EXECUTABLE_PATH` | – | Path to `chrome.exe` (needed for login) |
 | `AULA_MCP_TOKEN` | – | Secret for HTTP mode, at least 24 characters (required with `--http`) |
 | `AULA_MCP_PORT` | `7878` | HTTP port |
-| `AULA_MCP_HOST` | `127.0.0.1` | HTTP interface; keep it local, Funnel connects locally |
+| `AULA_MCP_HOST` | `127.0.0.1` | HTTP interface; keep it local, Funnel connects locally. `compose.yaml` sets it inside the container |
 | `AULA_CHILD_NAME` | first child | Default child for tools that need one |
 | `AULA_INSTITUTION_NAME` | first found | School (partial match) |
 | `AULA_API_URL` | `https://www.aula.dk/api/` | Aula API base URL |
@@ -238,6 +198,7 @@ npm run dev         # run from source (stdio)
 
 Tests use Node's built-in test runner through `tsx`:
 
+- `test/oauth.test.ts`, `test/sessionManager.test.ts` – login link and callback, token renewal and rotation, storage
 - `test/connection.test.ts` – restore, keepalive, backoff, on-demand reconnect, and that network errors never throw away a valid session
 - `test/groups.test.ts` – parsing groups and the contact list, choosing the class, paging, and that no contact details get through
 - `test/http.integration.test.ts` – starts the built server in HTTP mode and checks health, token checks, the tool list and the not-logged-in answers
@@ -248,17 +209,17 @@ New Aula endpoints are added one at a time: a pure function in `src/lib/` with u
 
 ## Troubleshooting
 
-**Claude says the connector can't be reached (502).** The PC is off or asleep, the server isn't running, or Funnel is off. Check `data\server.log`, `Get-ScheduledTask "Aula MCP Server"`, `curl http://127.0.0.1:7878/health` and `tailscale funnel status`.
+**Claude says the connector can't be reached (502).** The PC is off or asleep, Docker or the container isn't running, or Funnel is off. Check `docker compose ps`, `docker compose logs --tail 100` and `tailscale funnel status`.
 
-**"Aula could not be reached right now".** A network or Aula problem; the session is kept and the server keeps retrying. Nothing to do.
+**"Aula could not be reached right now".** A network or Aula problem; the login is kept and the server keeps retrying. Nothing to do.
 
-**"Session expired" / "Call aula_login".** Aula rejected the session (it happens after a while or after Aula maintenance). Ask Claude to log you in and scan the QR code.
+**"Call aula_login".** There is no login, or Aula refused the refresh token. Ask Claude to log you in.
 
-**Chrome doesn't open.** Check `BROWSER_EXECUTABLE_PATH`, and that the server runs in your desktop session (the scheduled task does).
+**Claude does not know `aula_complete_login`.** Claude still has the old tool list; disconnect and reconnect the connector.
 
 ## How it works
 
-The server uses [`@ilenhart/aula-apiclient-ts`](https://github.com/ilenhart/AulaAPIClient) for Aula's internal API, and `puppeteer-core` with your installed Chrome to capture the session cookie after the MitID login. Content from Aula is in Danish; Claude translates it.
+The server uses [`@ilenhart/aula-apiclient-ts`](https://github.com/ilenhart/AulaAPIClient) for Aula's internal API and opens its sessions with OAuth tokens (`src/lib/oauth.ts`). Content from Aula is in Danish; Claude translates it.
 
 ## License
 

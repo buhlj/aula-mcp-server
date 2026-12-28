@@ -1,20 +1,13 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { errorMessage } from '../lib/errors.js';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as crypto from 'crypto';
-import { fileURLToPath } from 'url';
-import { dirname } from 'path';
-
-// Get current file's directory (works in ESM)
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-
-// Project root is one level up from dist/ directory
-const PROJECT_ROOT = path.join(__dirname, '..');
+import { config } from '../config.js';
 
 // Directory for storing downloaded attachments
-const ATTACHMENTS_DIR = path.join(PROJECT_ROOT, 'data', 'attachments');
+const ATTACHMENTS_DIR = path.join(config.dataDir, 'attachments');
 
 // Ensure attachments directory exists
 if (!fs.existsSync(ATTACHMENTS_DIR)) {
@@ -155,7 +148,7 @@ export function registerAttachmentTools(server: McpServer) {
           ],
         };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         return {
           content: [
             {
@@ -292,7 +285,7 @@ export function registerAttachmentTools(server: McpServer) {
           };
         }
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         return {
           content: [
             {

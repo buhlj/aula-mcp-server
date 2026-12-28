@@ -4,7 +4,7 @@
 
 .DESCRIPTION
   Used by the scheduled task that install-autostart.ps1 creates, but can also
-  be run by hand. Settings (token, port, Chrome path) come from .env in the
+  be run by hand. Settings (token, port) come from .env in the
   project folder. Output goes to data\server.log, which is rotated at 5 MB.
 
   The server itself restores the stored Aula session on start and reconnects

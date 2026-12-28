@@ -87,6 +87,7 @@ test('lists all tools, including the new group tools', { skip: !built && 'run np
   const names: string[] = message.result.tools.map((t: { name: string }) => t.name);
   for (const name of [
     'aula_login',
+    'aula_complete_login',
     'aula_session_status',
     'aula_list_children',
     'aula_get_posts',
@@ -106,4 +107,16 @@ test('without a session, data tools ask for login instead of crashing', { skip: 
 test('session status reports no session', { skip: !built && 'run npm run build first' }, async () => {
   const { message } = await rpc('tools/call', { name: 'aula_session_status', arguments: {} }, 4);
   assert.match(message.result.content[0].text, /"authenticated":false/);
+});
+
+test('login gives a link, and a callback from another login is refused', { skip: !built && 'run npm run build first' }, async () => {
+  const login = await rpc('tools/call', { name: 'aula_login', arguments: {} }, 5);
+  assert.match(login.message.result.content[0].text, /https:\/\/login\.aula\.dk\/\S+code_challenge=/);
+  const done = await rpc(
+    'tools/call',
+    { name: 'aula_complete_login', arguments: { callback_url: 'https://app-private.aula.dk/?code=x&state=unknown' } },
+    6
+  );
+  assert.equal(done.message.result.isError, true);
+  assert.match(done.message.result.content[0].text, /aula_login/);
 });

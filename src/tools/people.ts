@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { errorMessage } from '../lib/errors.js';
 import type { AulaAPIClient } from '@ilenhart/aula-apiclient-ts';
 
 export function registerPeopleTools(
@@ -75,7 +76,7 @@ export function registerPeopleTools(
           ],
         };
       } catch (err) {
-        const message = err instanceof Error ? err.message : String(err);
+        const message = errorMessage(err);
         return {
           content: [{ type: 'text' as const, text: `Failed to search people: ${message}` }],
           isError: true,

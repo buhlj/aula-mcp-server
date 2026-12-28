@@ -2,9 +2,12 @@ import fs from 'fs';
 import path from 'path';
 import { config } from '../config.js';
 import type { ISessionIdProvider } from '@ilenhart/aula-apiclient-ts';
+import type { AulaTokens } from '../lib/oauth.js';
 
 export interface StoredSession {
   phpsessid: string;
+  /** Missing in files written before token login; those need a new login. */
+  tokens?: AulaTokens;
   lastPinged: number;
   createdAt: number;
   status: 'active' | 'expired' | 'reauth_pending';
@@ -12,7 +15,7 @@ export interface StoredSession {
 
 /**
  * File-based session store that implements ISessionIdProvider from AulaAPIClient.
- * Persists PHPSESSID to data/session.json so it survives MCP server restarts.
+ * Persists the tokens and PHPSESSID to data/session.json so they survive restarts.
  */
 export class SessionManager implements ISessionIdProvider {
   private filePath: string;
@@ -31,14 +34,39 @@ export class SessionManager implements ISessionIdProvider {
 
   setKnownAulaSessionId = async (aulaSessionId: string): Promise<void> => {
     const current = this.read();
-    const updated: StoredSession = {
+    // Aula also hands out a new id when it rejects a session, so this must not
+    // touch the status or the tokens.
+    this.write({
+      status: 'active',
+      createdAt: Date.now(),
+      ...current,
       phpsessid: aulaSessionId,
       lastPinged: Date.now(),
-      createdAt: current?.createdAt || Date.now(),
-      status: 'active',
-    };
-    this.write(updated);
+    });
   };
+
+  // --- Tokens ---
+
+  getTokens(): AulaTokens | null {
+    return this.read()?.tokens ?? null;
+  }
+
+  /** Store renewed tokens for the current login. */
+  saveTokens(tokens: AulaTokens): void {
+    const current = this.read();
+    this.write({
+      phpsessid: current?.phpsessid ?? '',
+      lastPinged: current?.lastPinged ?? 0,
+      createdAt: current?.createdAt ?? Date.now(),
+      status: 'active',
+      tokens,
+    });
+  }
+
+  /** Start over with the tokens from a new MitID login. */
+  startLogin(tokens: AulaTokens): void {
+    this.write({ phpsessid: '', lastPinged: 0, createdAt: Date.now(), status: 'active', tokens });
+  }
 
   // --- Helpers ---
 
@@ -48,7 +76,7 @@ export class SessionManager implements ISessionIdProvider {
 
   isSessionAvailable(): boolean {
     const session = this.read();
-    return !!session?.phpsessid && session.status === 'active';
+    return !!session?.tokens && session.status === 'active';
   }
 
   updateLastPinged(): void {
@@ -96,7 +124,7 @@ export class SessionManager implements ISessionIdProvider {
   private write(session: StoredSession): void {
     const tmpPath = this.filePath + '.tmp';
     try {
-      fs.writeFileSync(tmpPath, JSON.stringify(session, null, 2), 'utf-8');
+      fs.writeFileSync(tmpPath, JSON.stringify(session, null, 2), { encoding: 'utf-8', mode: 0o600 });
       fs.renameSync(tmpPath, this.filePath);
     } catch (err) {
       try { fs.unlinkSync(tmpPath); } catch { /* ignore */ }

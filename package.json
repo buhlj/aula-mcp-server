@@ -17,7 +17,7 @@
     "start:http": "node dist/index.js --http",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test \"test/*.test.ts\"",
-    "test:unit": "tsx --test test/connection.test.ts test/groups.test.ts",
+    "test:unit": "tsx --test test/connection.test.ts test/groups.test.ts test/oauth.test.ts test/sessionManager.test.ts",
     "prepublishOnly": "npm run build"
   },
   "keywords": [
@@ -43,7 +43,6 @@
     "@ilenhart/aula-apiclient-ts": "^1.0.0",
     "@modelcontextprotocol/sdk": "^1.12.0",
     "dotenv": "^16.4.0",
-    "puppeteer-core": "^23.0.0",
     "zod": "^3.23.0"
   },
   "devDependencies": {

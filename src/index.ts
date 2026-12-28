@@ -18,7 +18,7 @@ import { AulaAPIClient, AulaClientConfig } from '@ilenhart/aula-apiclient-ts';
 
 import { config } from './config.js';
 import { SessionManager } from './session/sessionManager.js';
-import type { QRCaptureSession } from './browser/qrCapture.js';
+import { TokenManager } from './session/tokenManager.js';
 import { registerAuthTools } from './tools/auth.js';
 import { registerPostsTools } from './tools/posts.js';
 import { registerMessagesTools } from './tools/messages.js';
@@ -31,17 +31,19 @@ import { registerAttachmentTools } from './tools/attachments.js';
 import { registerChildrenTools } from './tools/children.js';
 import { registerGroupTools } from './tools/groups.js';
 import { ConnectionManager } from './lib/connection.js';
-import { isSessionInvalidError } from './lib/errors.js';
+import { errorMessage, isLoginRequiredError, isSessionInvalidError } from './lib/errors.js';
 
 // ── Shared State ──────────────────────────────────────────────────────
 
 const sessionManager = new SessionManager();
-let qrSession: QRCaptureSession | null = null;
+const tokenManager = new TokenManager(sessionManager, config.aula.apiUrl);
 
 // ── Aula Client Initialization ────────────────────────────────────────
 
-/** Create a logged-in Aula client from the stored session (does not store it). */
+/** Open a new Aula session from the stored tokens and create a client for it. */
 async function createAulaClient(): Promise<AulaAPIClient> {
+  await tokenManager.renewSession();
+
   const aulaConfig = new AulaClientConfig();
   aulaConfig.sessionIdProvider = sessionManager;
 
@@ -75,22 +77,24 @@ async function createAulaClient(): Promise<AulaAPIClient> {
 const connection = new ConnectionManager<AulaAPIClient>(
   {
     init: createAulaClient,
-    ping: (client) => client.PingAula(),
+    ping: async (client) => {
+      // Renew the tokens even while the session works, so the refresh token
+      // never gets old. If that fails, the session is still usable.
+      await tokenManager.getAccessToken().catch((err) => {
+        console.error(`[${new Date().toISOString()}] Token renewal failed: ${errorMessage(err)}`);
+      });
+      await client.PingAula();
+    },
     hasStoredSession: () => sessionManager.isSessionAvailable(),
     markExpired: () => sessionManager.markExpired(),
     isSessionInvalid: isSessionInvalidError,
+    isLoginRequired: isLoginRequiredError,
+    errorMessage,
     onPinged: () => sessionManager.updateLastPinged(),
     log: (msg) => console.error(msg),
   },
   { keepaliveMs: config.pingIntervalMinutes * 60 * 1000 }
 );
-
-/** Used after a fresh MitID login: build the client and hand it to the connection. */
-async function initAulaClient(): Promise<AulaAPIClient> {
-  const client = await createAulaClient();
-  connection.setClient(client);
-  return client;
-}
 
 const getClient = () => connection.getClient();
 
@@ -106,10 +110,7 @@ function createMcpServer(): McpServer {
 
   registerAuthTools(server, {
     sessionManager,
-    getQRSession: () => qrSession!,
-    setQRSession: (session) => { qrSession = session; },
     getAulaClient: getClient,
-    initAulaClient,
     connection,
   });
 
@@ -131,8 +132,8 @@ function createMcpServer(): McpServer {
 
 async function main() {
   // Restore the stored session in the background. Network errors (e.g. right
-  // after boot) are retried with backoff; only an explicit "session invalid"
-  // answer from Aula marks it expired.
+  // after boot) are retried with backoff; only when Aula refuses the refresh
+  // token is a new login needed.
   void connection.start();
 
   const useHttp = process.argv.includes('--http') || process.env.MCP_TRANSPORT === 'http';
@@ -148,15 +149,13 @@ async function main() {
 }
 
 // Handle graceful shutdown
-process.on('SIGINT', async () => {
+process.on('SIGINT', () => {
   connection.stop();
-  if (qrSession?.isOpen) await qrSession.close();
   process.exit(0);
 });
 
-process.on('SIGTERM', async () => {
+process.on('SIGTERM', () => {
   connection.stop();
-  if (qrSession?.isOpen) await qrSession.close();
   process.exit(0);
 });
 
